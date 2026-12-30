@@ -153,6 +153,8 @@ Route::middleware(LeaderMiddleware::class)->group(function () {
         Route::put('/reporter/{id}', [TrainingController::class, 'update'])->name('training.reporter.update');
         Route::delete('/reporter/{id}', [TrainingController::class, 'destroy'])->name('training.reporter.destroy');
         Route::post('/create-template', [TrainingController::class, 'createMonthlyTemplate'])->name('training.create.template');
+        Route::post('/sync-master-pdf/{Id_Training}', [TrainingController::class, 'syncMasterPdf'])->name('training.sync_master_pdf');
+        Route::post('/sync-master-pdf-month/{year}/{month}', [TrainingController::class, 'syncMonthMasterPdf'])->name('training.sync_master_pdf_month');
     });
 
     Route::prefix('temuan')->group(function () {

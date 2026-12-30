@@ -35,7 +35,14 @@ class TrainingController extends Controller
         $reportDate = Carbon::createFromDate($year, $month, 1)->format('Y-m-d');
         $members = MemberHelper::getAllMembers($reportDate);
 
-        return view('leaders.trainings.reporter', compact('page', 'reports', 'members', 'year', 'month'));
+        // Hanya akun milik Saiful yang dapat melihat & menggunakan fitur re-upload master PDF
+        $loginUser = User::where('Id_User', session('Id_User'))->first();
+        $isSaiful = $loginUser && (
+            strtolower($loginUser->Username_User ?? '') === 'saiful' ||
+            strtolower($loginUser->Name_User ?? '') === 'saiful'
+        );
+
+        return view('leaders.trainings.reporter', compact('page', 'reports', 'members', 'year', 'month', 'isSaiful'));
     }
 
     public function create_reporter(Request $request)
@@ -553,6 +560,206 @@ class TrainingController extends Controller
         $listReport->save();
 
         return redirect()->back()->with('success', 'Approval berhasil direset.');
+    }
+
+    /**
+     * Upload / salin ulang file PDF dari master data procedure untuk sebuah training
+     * berdasarkan data master di DB (tabel procedures) selama item list_training belum ada approval sama sekali.
+     */
+    public function syncMasterPdf($Id_Training)
+    {
+        $loginUser = User::where('Id_User', session('Id_User'))->first();
+        $isSaiful = $loginUser && (
+            strtolower($loginUser->Username_User ?? '') === 'saiful' ||
+            strtolower($loginUser->Name_User ?? '') === 'saiful'
+        );
+
+        if (! $isSaiful) {
+            return redirect()->back()->withErrors(['error' => 'Hanya akun Saiful yang diizinkan untuk mengupload ulang master PDF.']);
+        }
+
+        // Hindari timeout
+        set_time_limit(0);
+        ini_set('max_execution_time', 0);
+        ini_set('memory_limit', '512M');
+
+        $training = Training::findOrFail($Id_Training);
+        $publicStoragePath = config('filesystems.disks.public.root', public_path('storage'));
+        $appPublicStoragePath = storage_path('app/public');
+
+        $timeTraining = Carbon::parse($training->Start_Training)->format('Y-m-d');
+        $targetDir = $publicStoragePath . DIRECTORY_SEPARATOR . 'trainings' . DIRECTORY_SEPARATOR . $timeTraining . '_' . $training->Id_Member;
+
+        if (! is_dir($targetDir)) {
+            @mkdir($targetDir, 0755, true);
+        }
+
+        // Ambil list training yang belum ada approval sama sekali (member, leader, auditor)
+        $unapprovedItems = List_Training::where('Id_Training', $training->Id_Training)
+            ->whereNull('Time_List_Report')
+            ->whereNull('Time_Approved_Leader')
+            ->whereNull('Time_Approved_Auditor')
+            ->get();
+
+        if ($unapprovedItems->isEmpty()) {
+            return redirect()->back()->with('warning', 'Tidak ada item unapproved yang dapat disinkronkan.');
+        }
+
+        $syncedCount = 0;
+        $dbMatchedCount = 0;
+
+        foreach ($unapprovedItems as $item) {
+            $baseProcName = $item->display_name;
+
+            // Cari data master procedure di database
+            $procedure = Procedure::where('Name_Tractor', $item->Name_Tractor)
+                ->where('Name_Area', $item->Name_Area)
+                ->where(function ($q) use ($item, $baseProcName) {
+                    $q->where('Name_Procedure', $item->Name_Procedure)
+                      ->orWhere('Name_Procedure', $baseProcName);
+                })
+                ->first();
+
+            if ($procedure) {
+                $dbMatchedCount++;
+
+                // Sinkronkan data prosedur jika ada pembaruan di master procedure
+                if (! empty($procedure->Item_Procedure) && $item->Item_Procedure !== $procedure->Item_Procedure) {
+                    $item->Item_Procedure = $procedure->Item_Procedure;
+                    $item->save();
+                }
+
+                $procFileName = $procedure->Name_Procedure . '.pdf';
+                $destPdfPath = $targetDir . DIRECTORY_SEPARATOR . $item->Name_Procedure . '.pdf';
+
+                // Cek kemungkinan lokasi file master PDF
+                $candidatePaths = [
+                    $publicStoragePath . DIRECTORY_SEPARATOR . 'procedures' . DIRECTORY_SEPARATOR . $item->Name_Tractor . DIRECTORY_SEPARATOR . $item->Name_Area . DIRECTORY_SEPARATOR . $procFileName,
+                    $appPublicStoragePath . DIRECTORY_SEPARATOR . 'procedures' . DIRECTORY_SEPARATOR . $item->Name_Tractor . DIRECTORY_SEPARATOR . $item->Name_Area . DIRECTORY_SEPARATOR . $procFileName,
+                ];
+
+                foreach ($candidatePaths as $sourcePath) {
+                    if (is_file($sourcePath)) {
+                        if (@copy($sourcePath, $destPdfPath)) {
+                            $syncedCount++;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        $message = "Berhasil memproses {$dbMatchedCount} prosedur unapproved berdasarkan master data DB (dengan {$syncedCount} file PDF tersalin).";
+
+        return redirect()->back()->with('success', $message);
+    }
+
+    /**
+     * Upload / salin ulang file PDF dari master data procedure untuk seluruh training dalam satu bulan
+     * berdasarkan data master di DB (tabel procedures) selama item list_training belum ada approval sama sekali.
+     */
+    public function syncMonthMasterPdf($year, $month)
+    {
+        $loginUser = User::where('Id_User', session('Id_User'))->first();
+        $isSaiful = $loginUser && (
+            strtolower($loginUser->Username_User ?? '') === 'saiful' ||
+            strtolower($loginUser->Name_User ?? '') === 'saiful'
+        );
+
+        if (! $isSaiful) {
+            return redirect()->back()->withErrors(['error' => 'Hanya akun Saiful yang diizinkan untuk mengupload ulang master PDF.']);
+        }
+
+        // Hindari timeout eksekusi
+        set_time_limit(0);
+        ini_set('max_execution_time', 0);
+        ini_set('memory_limit', '512M');
+
+        $trainings = Training::whereYear('Start_Training', $year)
+            ->whereMonth('Start_Training', $month)
+            ->get();
+
+        if ($trainings->isEmpty()) {
+            return redirect()->back()->with('warning', 'Tidak ada data training pada bulan ini.');
+        }
+
+        $publicStoragePath = config('filesystems.disks.public.root', public_path('storage'));
+        $appPublicStoragePath = storage_path('app/public');
+
+        $totalSynced = 0;
+        $totalDbMatched = 0;
+        $processedTrainings = 0;
+
+        foreach ($trainings as $training) {
+            $timeTraining = Carbon::parse($training->Start_Training)->format('Y-m-d');
+            $targetDir = $publicStoragePath . DIRECTORY_SEPARATOR . 'trainings' . DIRECTORY_SEPARATOR . $timeTraining . '_' . $training->Id_Member;
+
+            if (! is_dir($targetDir)) {
+                @mkdir($targetDir, 0755, true);
+            }
+
+            // Ambil hanya item yang belum diapprove sama sekali
+            $unapprovedItems = List_Training::where('Id_Training', $training->Id_Training)
+                ->whereNull('Time_List_Report')
+                ->whereNull('Time_Approved_Leader')
+                ->whereNull('Time_Approved_Auditor')
+                ->get();
+
+            if ($unapprovedItems->isEmpty()) {
+                continue;
+            }
+
+            $processedTrainings++;
+
+            foreach ($unapprovedItems as $item) {
+                $baseProcName = $item->display_name;
+
+                // Cari data master procedure di database
+                $procedure = Procedure::where('Name_Tractor', $item->Name_Tractor)
+                    ->where('Name_Area', $item->Name_Area)
+                    ->where(function ($q) use ($item, $baseProcName) {
+                        $q->where('Name_Procedure', $item->Name_Procedure)
+                          ->orWhere('Name_Procedure', $baseProcName);
+                    })
+                    ->first();
+
+                if ($procedure) {
+                    $totalDbMatched++;
+
+                    // Sinkronkan Item_Procedure jika di master DB ada perubahan
+                    if (! empty($procedure->Item_Procedure) && $item->Item_Procedure !== $procedure->Item_Procedure) {
+                        $item->Item_Procedure = $procedure->Item_Procedure;
+                        $item->save();
+                    }
+
+                    $procFileName = $procedure->Name_Procedure . '.pdf';
+                    $destPdfPath = $targetDir . DIRECTORY_SEPARATOR . $item->Name_Procedure . '.pdf';
+
+                    // Cek kemungkinan lokasi file master PDF
+                    $candidatePaths = [
+                        $publicStoragePath . DIRECTORY_SEPARATOR . 'procedures' . DIRECTORY_SEPARATOR . $item->Name_Tractor . DIRECTORY_SEPARATOR . $item->Name_Area . DIRECTORY_SEPARATOR . $procFileName,
+                        $appPublicStoragePath . DIRECTORY_SEPARATOR . 'procedures' . DIRECTORY_SEPARATOR . $item->Name_Tractor . DIRECTORY_SEPARATOR . $item->Name_Area . DIRECTORY_SEPARATOR . $procFileName,
+                    ];
+
+                    foreach ($candidatePaths as $sourcePath) {
+                        if (is_file($sourcePath)) {
+                            if (@copy($sourcePath, $destPdfPath)) {
+                                $totalSynced++;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if ($processedTrainings === 0) {
+            return redirect()->back()->with('warning', 'Semua item training di bulan ini sudah memiliki approval atau tidak memiliki data.');
+        }
+
+        $msg = "Berhasil memproses data master procedure pada {$processedTrainings} training member ({$totalDbMatched} prosedur unapproved terverifikasi di master data DB, {$totalSynced} file PDF disinkronkan).";
+
+        return redirect()->back()->with('success', $msg);
     }
 
 }
